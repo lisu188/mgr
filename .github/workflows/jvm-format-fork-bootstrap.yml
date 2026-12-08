@@ -1,0 +1,60 @@
+name: JVM fork formatting bootstrap
+on:
+  push:
+    branches:
+      - maintenance/jvm-format-20261208
+    paths:
+      - .github/workflows/jvm-format-fork-bootstrap.yml
+permissions:
+  contents: read
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Format public fork sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --silent --show-error --location --retry 3 'https://github.com/google/google-java-format/releases/download/v1.37.0/google-java-format-1.37.0-all-deps.jar' -o "$tmp/gjf.jar"
+          echo '834b2a0c38cb774953322a84b5ca3f2f40dd3156650b3cd44d3b744345962f7a  '"$tmp/gjf.jar" | sha256sum --check
+          curl --fail --silent --show-error --location --retry 3 'https://github.com/Kotlin/ktfmt/releases/download/v0.65.1/ktfmt-0.65.1-with-dependencies.jar' -o "$tmp/ktfmt.jar"
+          echo '97caf2a7f78fe4d129e96b53d6df238d00540c2fc35cb930a86548ebfeb36da1  '"$tmp/ktfmt.jar" | sha256sum --check
+          for entry in 'gemrb:92a71ab2a557a0a209c1c42968569b7b8a8580d9' 'vcmi:5307722f5f30e636860b7f8a08af1d684582e0b7'; do
+            name="${entry%%:*}"
+            expected="${entry#*:}"
+            git clone --no-checkout --filter=blob:none --depth 1 --branch maintenance/jvm-format-20261208 "https://github.com/lisu188/$name.git" "$tmp/$name"
+            (
+              cd "$tmp/$name"
+              test "$(git rev-parse HEAD)" = "$expected"
+              git sparse-checkout init --no-cone
+              git sparse-checkout set --no-cone '*.java' '*.kt' '*.kts'
+              git checkout --force HEAD
+              mapfile -d '' -t java_files < <(git ls-files -z -- '*.java' ':(exclude,glob)**/third_party/**' ':(exclude,glob)**/vendor/**' ':(exclude,glob)**/generated/**' ':(exclude,glob)**/reconstruction/**')
+              mapfile -d '' -t kotlin_files < <(git ls-files -z -- '*.kt' '*.kts' ':(exclude,glob)**/third_party/**' ':(exclude,glob)**/vendor/**' ':(exclude,glob)**/generated/**' ':(exclude,glob)**/reconstruction/**')
+              if (( ${#java_files[@]} )); then printf '%s\0' "${java_files[@]/#/./}" | xargs -0 -r -n 64 java -jar "$tmp/gjf.jar" --replace; fi
+              if (( ${#kotlin_files[@]} )); then printf '%s\0' "${kotlin_files[@]/#/./}" | xargs -0 -r -n 64 java -jar "$tmp/ktfmt.jar" --google-style; fi
+              git diff --stat
+              git diff --check
+              python3 - "$name" "$expected" <<'PY'
+          import base64, hashlib, json, pathlib, subprocess, sys
+          repo, commit = sys.argv[1:]
+          paths = subprocess.check_output(["git", "diff", "--name-only", "-z"]).decode().split("\0")
+          files = [p for p in paths if p]
+          for path in files:
+              assert path.endswith((".java", ".kt", ".kts"))
+              data = pathlib.Path(path).read_bytes()
+              encoded = base64.b64encode(data).decode()
+              print("JVMFMT_META " + json.dumps({"repo": repo, "base": commit, "path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}))
+              for i in range(0, len(encoded), 1200):
+                  print("JVMFMT_CHUNK " + json.dumps({"repo": repo, "path": path, "index": i//1200, "data": encoded[i:i+1200]}))
+          print("JVMFMT_DONE " + json.dumps({"repo": repo, "base": commit, "files": len(files)}))
+          PY
+            )
+          done
